@@ -1,113 +1,159 @@
 #include <U8g2lib.h>
 #include <Wire.h>
+#include <EEPROM.h>
 
-// SSD1306 128x64 OLED — same display as the Tamagotchi board
 U8G2_SSD1306_128X64_NONAME_F_HW_I2C u8g2(U8G2_R2, U8X8_PIN_NONE);
 
 #define MOISTURE_PIN  A0
-#define BUZZER_PIN    2   // GPIO2, same as Tamagotchi Kit A
+#define BUZZER_PIN    2
+#define PIN_BTN_L     12
+#define PIN_BTN_M     13
+#define PIN_BTN_R     15
 
-// Calibration for 3.3V supply — tune these by watching serial output:
-//   put sensor in air (dry)  → note raw value → set MOISTURE_DRY
-//   put sensor in water (wet) → note raw value → set MOISTURE_WET
-// Sensor output is inverse: dry = higher ADC, wet = lower ADC
-#define MOISTURE_DRY  620
-#define MOISTURE_WET  280
+#define EEPROM_MAGIC_ADDR  0
+#define EEPROM_DRY_ADDR    2
+#define EEPROM_WET_ADDR    4
+#define EEPROM_MAGIC_0     0xCA
+#define EEPROM_MAGIC_1     0xFE
 
-#define THRESHOLD_DRY  30   // below this % = too dry
-#define THRESHOLD_WET  60   // above this % = too wet
+#define THRESHOLD_DRY  30
 
-void drawSadFace() {
-    u8g2.setDrawColor(1);
-    u8g2.drawCircle(96, 36, 15);
-    // X eyes
-    u8g2.drawLine(89, 28, 93, 35);
-    u8g2.drawLine(89, 35, 93, 28);
-    u8g2.drawLine(101, 28, 105, 35);
-    u8g2.drawLine(101, 35, 105, 28);
-    // Frown
-    u8g2.drawLine(90, 46, 92, 44);
-    u8g2.drawLine(92, 44, 100, 44);
-    u8g2.drawLine(100, 44, 102, 46);
+uint16_t calDry = 620;
+uint16_t calWet = 280;
+
+enum State { SETUP_DRY, SETUP_WET, MAIN };
+static State appState;
+static uint32_t mBtnDownAt = 0;
+
+void saveCalibration() {
+    EEPROM.write(EEPROM_MAGIC_ADDR,     EEPROM_MAGIC_0);
+    EEPROM.write(EEPROM_MAGIC_ADDR + 1, EEPROM_MAGIC_1);
+    EEPROM.write(EEPROM_DRY_ADDR,       calDry >> 8);
+    EEPROM.write(EEPROM_DRY_ADDR + 1,   calDry & 0xFF);
+    EEPROM.write(EEPROM_WET_ADDR,       calWet >> 8);
+    EEPROM.write(EEPROM_WET_ADDR + 1,   calWet & 0xFF);
+    EEPROM.commit();
 }
 
-void drawHappyFace() {
-    u8g2.setDrawColor(1);
-    u8g2.drawCircle(96, 36, 15);
-    // Dot eyes
-    u8g2.drawEllipse(90, 32, 3, 2);
-    u8g2.drawEllipse(102, 32, 3, 2);
-    // Smile — approximate arc with line segments
-    for (int i = 0; i < 10; i++) {
-        float a1 = (20.0f + i * 14.0f) * 3.14159f / 180.0f;
-        float a2 = (20.0f + (i + 1) * 14.0f) * 3.14159f / 180.0f;
-        u8g2.drawLine(
-            (int)(96 + 6 * cos(a1)), (int)(43 + 6 * sin(a1)),
-            (int)(96 + 6 * cos(a2)), (int)(43 + 6 * sin(a2))
-        );
+static bool waitForPress(uint8_t pin) {
+    if (digitalRead(pin) == HIGH) {
+        delay(30);
+        if (digitalRead(pin) == HIGH) {
+            while (digitalRead(pin) == HIGH) { yield(); }
+            delay(30);
+            return true;
+        }
     }
+    return false;
 }
 
-void drawScaredFace() {
-    u8g2.setDrawColor(1);
-    u8g2.drawCircle(96, 36, 15);
-    // Wide disc eyes
-    u8g2.drawDisc(90, 32, 3);
-    u8g2.drawDisc(102, 32, 3);
-    // Open-mouth O
-    u8g2.drawEllipse(96, 44, 3, 4);
+void drawSetup(const char* title, const char* instruction, int raw) {
+    u8g2.clearBuffer();
+    u8g2.setFont(u8g2_font_9x18B_tr);
+    u8g2.drawStr(0, 18, title);
+    u8g2.setFont(u8g2_font_6x12_tr);
+    u8g2.drawStr(0, 34, instruction);
+    u8g2.setCursor(0, 48);
+    u8g2.print("Raw: ");
+    u8g2.print(raw);
+    u8g2.drawStr(0, 62, "[MID] to confirm");
+    u8g2.sendBuffer();
 }
 
 void setup() {
     Serial.begin(SERIAL_BAUD);
+    pinMode(PIN_BTN_L, INPUT);
+    pinMode(PIN_BTN_M, INPUT);
+    pinMode(PIN_BTN_R, INPUT);
     pinMode(BUZZER_PIN, OUTPUT);
     digitalWrite(BUZZER_PIN, LOW);
+
+    EEPROM.begin(16);
     u8g2.begin();
+
+    // Hold LEFT at boot to force recalibration (clears bad EEPROM)
+    bool forceSetup = (digitalRead(PIN_BTN_L) == HIGH);
+
+    bool valid = EEPROM.read(EEPROM_MAGIC_ADDR)     == EEPROM_MAGIC_0 &&
+                 EEPROM.read(EEPROM_MAGIC_ADDR + 1) == EEPROM_MAGIC_1;
+    if (valid && !forceSetup) {
+        calDry = (EEPROM.read(EEPROM_DRY_ADDR) << 8) | EEPROM.read(EEPROM_DRY_ADDR + 1);
+        calWet = (EEPROM.read(EEPROM_WET_ADDR) << 8) | EEPROM.read(EEPROM_WET_ADDR + 1);
+        appState = (calDry != calWet) ? MAIN : SETUP_DRY;
+    } else {
+        appState = SETUP_DRY;
+    }
 }
 
 void loop() {
     int raw = analogRead(MOISTURE_PIN);
-    Serial.print("Raw A0: ");
-    Serial.println(raw);
 
-    int moisture = constrain(raw, MOISTURE_WET, MOISTURE_DRY);
-    moisture = map(moisture, MOISTURE_WET, MOISTURE_DRY, 100, 0);
+    if (appState == SETUP_DRY) {
+        drawSetup("1/2: DRY", "Dry soil or air", raw);
+        if (waitForPress(PIN_BTN_M)) {
+            calDry = raw;
+            appState = SETUP_WET;
+        }
 
-    Serial.print("Moisture: ");
-    Serial.print(moisture);
-    Serial.println("%");
+    } else if (appState == SETUP_WET) {
+        drawSetup("2/2: WET", "Wet soil or water", raw);
+        if (waitForPress(PIN_BTN_M)) {
+            calWet = raw;
+            // ensure dry > wet (sensor is inverted: dry = higher ADC)
+            if (calDry < calWet) {
+                uint16_t tmp = calDry;
+                calDry = calWet;
+                calWet = tmp;
+            }
+            if (calDry == calWet) {
+                // bad calibration — show error and restart setup
+                u8g2.clearBuffer();
+                u8g2.setFont(u8g2_font_9x18B_tr);
+                u8g2.drawStr(0, 24, "Values equal!");
+                u8g2.setFont(u8g2_font_6x12_tr);
+                u8g2.drawStr(0, 42, "Plug in sensor");
+                u8g2.drawStr(0, 54, "and try again.");
+                u8g2.sendBuffer();
+                delay(3000);
+                appState = SETUP_DRY;
+            } else {
+                saveCalibration();
+                appState = MAIN;
+            }
+        }
 
-    u8g2.clearBuffer();
-    u8g2.setFont(u8g2_font_9x18_tr);
-    u8g2.setCursor(0, 18);
-    u8g2.print("Moisture:");
-    u8g2.setCursor(0, 36);
-    u8g2.print(moisture);
-    u8g2.print(" %");
-
-    if (moisture < THRESHOLD_DRY) {
-        u8g2.setFont(u8g2_font_6x12_tr);
-        u8g2.drawStr(0, 46, "Too Dry!");
-        u8g2.drawStr(0, 55, "Water me,");
-        u8g2.drawStr(0, 64, "or I'll die!");
-        drawSadFace();
-        tone(BUZZER_PIN, 1000, 300);
-    } else if (moisture <= THRESHOLD_WET) {
-        u8g2.setFont(u8g2_font_6x12_tr);
-        u8g2.drawStr(0, 46, "Optimal!");
-        u8g2.drawStr(0, 55, "Thank you,");
-        u8g2.drawStr(0, 64, "Plant Parent");
-        drawHappyFace();
-        noTone(BUZZER_PIN);
     } else {
-        u8g2.setFont(u8g2_font_6x12_tr);
-        u8g2.drawStr(0, 46, "Too Wet!");
-        u8g2.drawStr(0, 55, "Let me dry,");
-        u8g2.drawStr(0, 64, "or I'll die");
-        drawScaredFace();
-        noTone(BUZZER_PIN);
+        // Hold MID 2 seconds to recalibrate
+        if (digitalRead(PIN_BTN_M) == HIGH) {
+            if (mBtnDownAt == 0) mBtnDownAt = millis();
+            if (millis() - mBtnDownAt > 2000) {
+                while (digitalRead(PIN_BTN_M) == HIGH) { yield(); }
+                mBtnDownAt = 0;
+                appState = SETUP_DRY;
+                return;
+            }
+        } else {
+            mBtnDownAt = 0;
+        }
+
+        int moisture = constrain(raw, calWet, calDry);
+        moisture = map(moisture, calWet, calDry, 100, 0);
+
+        char buf[6];
+        snprintf(buf, sizeof(buf), "%d%%", moisture);
+
+        u8g2.clearBuffer();
+        u8g2.setFont(u8g2_font_logisoso32_tr);
+        int w = u8g2.getStrWidth(buf);
+        u8g2.drawStr((128 - w) / 2, 48, buf);
+        u8g2.sendBuffer();
+
+        if (moisture < THRESHOLD_DRY) {
+            tone(BUZZER_PIN, 1000, 300);
+        } else {
+            noTone(BUZZER_PIN);
+        }
     }
 
-    u8g2.sendBuffer();
-    delay(200);
+    delay(100);
 }
